@@ -30,11 +30,13 @@ const CONFIG = {
  * ============================================================ */
 function doGet(e) {
   const action = (e && e.parameter && e.parameter.action) || 'fetch';
+  const force  = !!(e && e.parameter && e.parameter.force);
   try {
     if (action === 'ping')          return json_({ ok: true, ts: new Date().toISOString() });
     if (action === 'peek')          return json_(peek_());
     if (action === 'peekDispatch')  return json_(peekDispatch_());
     if (action === 'fetch')         return json_(buildPayload_());
+    if (action === 'insights')      return json_(getInsights_(force));
     return json_({ error: 'Unknown action: ' + action });
   } catch (err) {
     return json_({ error: String(err && err.message || err), stack: String(err && err.stack || '') });
@@ -384,6 +386,233 @@ function n_(v) {
   if (v === null || v === undefined || v === '') return 0;
   const x = Number(v);
   return isFinite(x) ? x : 0;
+}
+
+/* ============================================================
+ *  AI Insights — Claude proxy with 24h cache
+ *
+ *  Setup: add a script property named ANTHROPIC_API_KEY (Editor
+ *  → Project Settings → Script Properties). The script never
+ *  exposes the key to the browser.
+ *
+ *  Cache: at most ONE Claude call per 24h, shared by all users.
+ *  Force refresh: append &force=1 to the URL.
+ * ============================================================ */
+const INSIGHTS_CACHE_KEY    = 'insights_cache_v1';
+const INSIGHTS_TTL_HOURS    = 24;
+const INSIGHTS_MODEL        = 'claude-sonnet-4-6';
+const INSIGHTS_MAX_TOKENS   = 1800;
+
+const INSIGHTS_SYSTEM_PROMPT = [
+  'You are a fleet operations analyst for a 300-truck logistics company.',
+  'Given a JSON snapshot of one month\'s fleet P&L, produce 5–7 high-leverage business insights.',
+  'Each insight must include concrete rupee numbers from the data, fit in ≤2 sentences,',
+  'and identify the right follow-up action.',
+  'Output ONLY a JSON object — no prose, no markdown fences — matching this schema exactly:',
+  '{',
+  '  "insights": [',
+  '    {',
+  '      "title":     "string ≤ 36 chars",',
+  '      "narrative": "string ≤ 220 chars",',
+  '      "metric":    "string ≤ 28 chars (key headline number)",',
+  '      "severity":  "high" | "med" | "low",',
+  '      "action": {',
+  '        "type":  "filter_series" | "filter_status" | "open_vehicle" | "scroll_to" | "none",',
+  '        "value": "string"',
+  '      }',
+  '    }',
+  '  ]',
+  '}',
+  'Action value mapping:',
+  '  filter_series  value: a series code from the data, e.g. "AC", "AU"',
+  '  filter_status  value: "loss" | "idle" | "profit"',
+  '  open_vehicle   value: a vehicle number, e.g. "CG08AU8011"',
+  '  scroll_to      value: "emiTrapCard" | "anomCard" | "paretoChart" | "quadrantChart" | "seriesMatrixCard"',
+  '  none           value: ""',
+  'Order insights by ₹-impact, highest first. Use INR formatting (₹X L / ₹X Cr) inside narrative and metric.',
+].join('\n');
+
+function getInsights_(force) {
+  const props = PropertiesService.getScriptProperties();
+  if (!force) {
+    const raw = props.getProperty(INSIGHTS_CACHE_KEY);
+    if (raw) {
+      try {
+        const obj = JSON.parse(raw);
+        const ageMs = Date.now() - new Date(obj.generatedAt).getTime();
+        const ageHours = ageMs / 3600000;
+        if (ageHours < INSIGHTS_TTL_HOURS) {
+          obj.cached = true;
+          obj.ageHours = ageHours;
+          return obj;
+        }
+      } catch (e) {
+        // fall through to regenerate
+      }
+    }
+  }
+  const fresh = generateInsights_();
+  props.setProperty(INSIGHTS_CACHE_KEY, JSON.stringify(fresh));
+  fresh.cached = false;
+  fresh.ageHours = 0;
+  return fresh;
+}
+
+function generateInsights_() {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('ANTHROPIC_API_KEY');
+  if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set in script properties');
+  const payload = buildPayload_();
+  const summary = buildInsightSummary_(payload);
+  const insights = callClaude_(summary, apiKey);
+  return {
+    generatedAt: new Date().toISOString(),
+    insights: insights,
+    snapshot: summary,
+  };
+}
+
+function buildInsightSummary_(p) {
+  const trucks = p.trucks;
+  const totals = p.totals;
+  const round = function (x) { return Math.round(x); };
+
+  const emiTrapList = trucks
+    .filter(function (t) { return t.trips > 0 && t.emi > t.operatingProfit; })
+    .map(function (t) { return { vehicle: t.vehicle, series: t.series, opProfit: round(t.operatingProfit), emi: round(t.emi), gap: round(t.emi - t.operatingProfit) }; })
+    .sort(function (a, b) { return b.gap - a.gap; });
+  const emiTrapBleed = emiTrapList.reduce(function (s, x) { return s + x.gap; }, 0);
+
+  const idleList = trucks
+    .filter(function (t) { return t.trips === 0 && t.emi > 0; })
+    .map(function (t) { return { vehicle: t.vehicle, series: t.series, emi: round(t.emi) }; })
+    .sort(function (a, b) { return b.emi - a.emi; });
+  const idleEmi = idleList.reduce(function (s, x) { return s + x.emi; }, 0);
+
+  // Series rollups (extra: by avg margin)
+  const seriesByNet = p.seriesBreakdown.slice();
+  const seriesByMargin = p.seriesBreakdown.map(function (s) {
+    return Object.assign({}, s, { avgMargin: s.billing > 0 ? (s.netEarnings / s.billing) * 100 : 0 });
+  }).sort(function (a, b) { return b.avgMargin - a.avgMargin; });
+
+  // Pareto peak
+  const sorted = trucks.slice().sort(function (a, b) { return b.netEarnings - a.netEarnings; });
+  var cum = 0, peak = -Infinity, peakIdx = 0;
+  for (var i = 0; i < sorted.length; i++) {
+    cum += sorted[i].netEarnings;
+    if (cum > peak) { peak = cum; peakIdx = i; }
+  }
+  const finalNet = cum;
+  const peakPctFleet = sorted.length ? ((peakIdx + 1) / sorted.length) * 100 : 0;
+
+  const lite = function (t) {
+    return { vehicle: t.vehicle, series: t.series, net: round(t.netEarnings), billing: round(t.billing), trips: t.trips };
+  };
+
+  return {
+    period: p.meta.period,
+    totals: {
+      billing: round(totals.billing),
+      totalExpense: round(totals.totalExpense),
+      operatingProfit: round(totals.operatingProfit),
+      netEarnings: round(totals.netEarnings),
+      trips: totals.trips,
+      diesel: round(totals.diesel),
+      emi: round(totals.emi),
+      paper: round(totals.paper),
+      driverAc: round(totals.driverAc),
+      fastag: round(totals.fastag),
+      tyre: round(totals.tyre),
+      fleetSize: totals.fleetSize,
+      profitable: totals.profitable,
+      unprofitable: totals.unprofitable,
+      idle: totals.idle,
+      opMargin: Number(totals.opMargin.toFixed(2)),
+      profitMargin: Number(totals.profitMargin.toFixed(2)),
+      avgTripsPerTruck: Number(totals.avgTripsPerTruck.toFixed(2)),
+    },
+    expenseBreakdown: p.expenseBreakdown.map(function (e) { return { name: e.name, value: round(e.value), pctOfBilling: totals.billing > 0 ? Number((e.value / totals.billing * 100).toFixed(1)) : 0 }; }),
+    emiTrap: { count: emiTrapList.length, totalBleed: emiTrapBleed, top5: emiTrapList.slice(0, 5) },
+    idle:    { count: idleList.length, totalEmi: idleEmi, top5: idleList.slice(0, 5) },
+    series: {
+      topByNet:       seriesByNet.slice(0, 3).map(function (s) { return { series: s.series, count: s.count, net: round(s.netEarnings), billing: round(s.billing) }; }),
+      bottomByNet:    seriesByNet.slice(-3).map(function (s) { return { series: s.series, count: s.count, net: round(s.netEarnings), billing: round(s.billing) }; }),
+      topByMargin:    seriesByMargin.slice(0, 3).map(function (s) { return { series: s.series, count: s.count, avgMargin: Number(s.avgMargin.toFixed(1)) }; }),
+      bottomByMargin: seriesByMargin.slice(-3).map(function (s) { return { series: s.series, count: s.count, avgMargin: Number(s.avgMargin.toFixed(1)) }; }),
+    },
+    paretoPeak: { pctFleet: Number(peakPctFleet.toFixed(1)), value: round(peak), drag: round(peak - finalNet), finalNet: round(finalNet) },
+    topTrucks:    sorted.slice(0, 10).map(lite),
+    bottomTrucks: sorted.slice(-10).map(lite),
+  };
+}
+
+function callClaude_(summary, apiKey) {
+  const body = {
+    model: INSIGHTS_MODEL,
+    max_tokens: INSIGHTS_MAX_TOKENS,
+    system: INSIGHTS_SYSTEM_PROMPT,
+    messages: [
+      { role: 'user', content: 'Here is this month\'s fleet snapshot. Generate the insights JSON.\n\n' + JSON.stringify(summary) },
+    ],
+  };
+  const response = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    payload: JSON.stringify(body),
+    muteHttpExceptions: true,
+  });
+  const code = response.getResponseCode();
+  const text = response.getContentText();
+  if (code < 200 || code >= 300) {
+    throw new Error('Claude API error ' + code + ': ' + text.slice(0, 500));
+  }
+  var result;
+  try { result = JSON.parse(text); }
+  catch (e) { throw new Error('Could not parse Claude HTTP response as JSON: ' + text.slice(0, 300)); }
+  if (!result.content || !result.content[0] || !result.content[0].text) {
+    throw new Error('Claude response missing content[0].text: ' + text.slice(0, 300));
+  }
+  return parseInsightsJson_(result.content[0].text);
+}
+
+function parseInsightsJson_(text) {
+  // Strip code fences if present.
+  const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  // Find the first {...} block in case Claude wraps in prose.
+  const start = stripped.indexOf('{');
+  const end   = stripped.lastIndexOf('}');
+  if (start < 0 || end < 0 || end <= start) {
+    throw new Error('No JSON object found in Claude response: ' + text.slice(0, 200));
+  }
+  const slice = stripped.slice(start, end + 1);
+  var obj;
+  try { obj = JSON.parse(slice); }
+  catch (e) { throw new Error('Insights JSON parse failed: ' + e.message + ' — raw: ' + slice.slice(0, 300)); }
+  if (!obj.insights || !Array.isArray(obj.insights)) {
+    throw new Error('Insights JSON missing `insights` array.');
+  }
+  // Defensive normalization
+  return obj.insights.map(function (it) {
+    return {
+      title:     String(it.title || '').slice(0, 60),
+      narrative: String(it.narrative || '').slice(0, 280),
+      metric:    String(it.metric || '').slice(0, 40),
+      severity:  ['high', 'med', 'low'].indexOf(it.severity) >= 0 ? it.severity : 'low',
+      action:    {
+        type:  ['filter_series', 'filter_status', 'open_vehicle', 'scroll_to', 'none'].indexOf(it.action && it.action.type) >= 0 ? it.action.type : 'none',
+        value: String((it.action && it.action.value) || ''),
+      },
+    };
+  });
+}
+
+function testInsights() {
+  const r = getInsights_(true);
+  Logger.log('Cached: ' + r.cached + ', insights: ' + r.insights.length);
+  for (var i = 0; i < r.insights.length; i++) Logger.log((i+1) + '. ' + r.insights[i].title + ' [' + r.insights[i].severity + '] → ' + r.insights[i].action.type + ':' + r.insights[i].action.value);
 }
 
 /* ============================================================

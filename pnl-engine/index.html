@@ -456,6 +456,40 @@ tr.flagged-med  .veh-cell{color:#FCD34D}
 .quad-label.bl{bottom:36px;left:42px}
 .quad-label.br{bottom:36px;right:14px}
 
+/* ========== AI INSIGHTS ========== */
+.insights-card{border:1px solid rgba(245,197,24,0.25)}
+.insights-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px;margin-top:12px}
+.insight-card{
+  position:relative;background:rgba(255,255,255,0.03);border:1px solid var(--line);
+  border-radius:12px;padding:16px 16px 16px 22px;display:flex;flex-direction:column;gap:8px;
+  transition:border-color 0.15s,background 0.15s;
+}
+.insight-card:hover{border-color:var(--line-2);background:rgba(255,255,255,0.05)}
+.insight-card::before{
+  content:'';position:absolute;left:0;top:14px;bottom:14px;width:4px;border-radius:0 4px 4px 0;
+  background:var(--good);
+}
+.insight-card.sev-high::before{background:var(--coral)}
+.insight-card.sev-med::before{background:var(--gold)}
+.insight-card .ic-title{font-family:'Montserrat';font-weight:800;font-size:14px;color:#fff;letter-spacing:0.02em}
+.insight-card .ic-metric{font-family:'JetBrains Mono';font-weight:700;font-size:13px;color:var(--gold)}
+.insight-card .ic-narrative{font-size:12.5px;line-height:1.6;color:var(--muted)}
+.insight-card .ic-action{
+  margin-top:auto;align-self:flex-start;padding:6px 11px;font-size:11px;
+  background:transparent;border:1px solid var(--line-2);border-radius:6px;
+  color:var(--gold);cursor:pointer;font-family:'DM Sans';font-weight:600;
+  text-transform:uppercase;letter-spacing:0.06em;transition:all 0.15s;
+}
+.insight-card .ic-action:hover{background:rgba(245,197,24,0.1);border-color:var(--gold);color:#fff}
+.insights-loading{display:flex;align-items:center;gap:10px;padding:14px;color:var(--muted);font-size:13px}
+.insights-loading::before{
+  content:'';width:14px;height:14px;border:2px solid rgba(245,197,24,0.3);border-top-color:var(--gold);
+  border-radius:50%;animation:spin 0.8s linear infinite;display:inline-block;
+}
+.insights-error{padding:14px;color:var(--coral);font-size:12.5px;line-height:1.6;font-family:'JetBrains Mono'}
+.insights-error a{color:var(--gold);text-decoration:underline;cursor:pointer}
+@keyframes spin{to{transform:rotate(360deg)}}
+
 /* ========== MOBILE / TOUCH ========== */
 .multi-select-panel{min-width:min(240px,calc(100vw - 32px))}
 
@@ -499,6 +533,7 @@ tr.flagged-med  .veh-cell{color:#FCD34D}
   .table-head{padding:18px}
   .emi-head{grid-template-columns:1fr;gap:10px}
   .trip-summary{grid-template-columns:1fr;gap:10px}
+  .insights-grid{grid-template-columns:1fr}
 }
 
 /* nice scrollbars */
@@ -1030,6 +1065,19 @@ function render(){
     <!-- KPI GRID -->
     <section class="kpi-grid">${renderKpiCards(t)}</section>
 
+    <!-- AI INSIGHTS -->
+    <section class="card insights-card" id="insightsCard">
+      <div class="card-head">
+        <div>
+          <h3 style="color:var(--gold)">✦ AI Business Insights</h3>
+          <div class="desc">Plain-English fleet analysis written by Claude. Refreshed at most once per day, shared by all viewers.</div>
+        </div>
+        <button class="btn" id="insightsBtn" type="button">Generate</button>
+      </div>
+      <div id="insightsBody"><div class="desc" style="padding:14px 0;color:var(--muted-2)">Click <b>Generate</b> to load today's insights.</div></div>
+      <div class="desc" id="insightsMeta" style="margin-top:10px"></div>
+    </section>
+
     <!-- EMPTY STATE (shown only when filter empties the set) -->
     <section class="empty-state" id="emptyState">
       <div class="card" style="text-align:center;padding:60px 30px">
@@ -1269,6 +1317,13 @@ function render(){
 
   // Touch-friendly bindings (anomaly chip tap-to-reveal)
   bindMobileTaps();
+
+  // Wire — AI insights
+  document.getElementById('insightsBtn')?.addEventListener('click', () => loadInsights(false));
+  // Auto-load on revisit only if the user has previously generated insights on this device
+  if (localStorage.getItem(INSIGHTS_SEEN_KEY) && localStorage.getItem(SYNC_KEY)) {
+    setTimeout(() => loadInsights(false), 300);
+  }
 
   // Wire — anomaly banner "View" jump
   document.addEventListener('click', e => {
@@ -2213,6 +2268,141 @@ function initTripScrollFade(scope){
     requestAnimationFrame(update);
   });
 }
+
+// =========================
+// AI INSIGHTS
+// =========================
+const INSIGHTS_SEEN_KEY = 'traq_pnl_insights_seen';
+
+async function loadInsights(force = false){
+  const url = localStorage.getItem(SYNC_KEY);
+  const body = document.getElementById('insightsBody');
+  const meta = document.getElementById('insightsMeta');
+  const btn  = document.getElementById('insightsBtn');
+  if (!body) return;
+  if (!url) {
+    body.innerHTML = `<div class="insights-error">No Cloud Sync URL saved. Open <b>☁ Cloud Sync</b> in the top bar, paste your Apps Script /exec URL, then come back.</div>`;
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = force ? 'Refreshing…' : 'Loading…'; }
+  body.innerHTML = `<div class="insights-loading">Asking Claude for today's insights…</div>`;
+  if (meta) meta.innerHTML = '';
+  try {
+    const sep = url.includes('?') ? '&' : '?';
+    const r = await fetch(`${url}${sep}action=insights${force ? '&force=1' : ''}`);
+    const j = await r.json();
+    if (j.error) {
+      body.innerHTML = `<div class="insights-error">Server error: ${escapeHtml(j.error)}<br/><br/><a data-act="retry">Try again</a> · <a data-act="force">Force refresh</a></div>`;
+      return;
+    }
+    if (!j.insights || !Array.isArray(j.insights) || j.insights.length === 0) {
+      body.innerHTML = `<div class="insights-error">Empty insights response. <a data-act="force">Force refresh</a></div>`;
+      return;
+    }
+    renderInsightCards(j.insights);
+    renderInsightsMeta(j);
+    localStorage.setItem(INSIGHTS_SEEN_KEY, '1');
+  } catch (e) {
+    body.innerHTML = `<div class="insights-error">Fetch failed: ${escapeHtml(e.message)}<br/><br/><a data-act="retry">Try again</a></div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Regenerate'; }
+  }
+}
+
+function renderInsightCards(insights){
+  const body = document.getElementById('insightsBody');
+  if (!body) return;
+  body.innerHTML = `<div class="insights-grid">${insights.map(it => {
+    const sev = it.severity === 'high' ? 'sev-high' : it.severity === 'med' ? 'sev-med' : '';
+    const actionBtn = (it.action && it.action.type && it.action.type !== 'none')
+      ? `<button class="ic-action" data-action-type="${escapeHtml(it.action.type)}" data-action-value="${escapeHtml(it.action.value || '')}">${insightActionLabel(it.action)}</button>`
+      : '';
+    return `<div class="insight-card ${sev}">
+      <div class="ic-title">${escapeHtml(it.title)}</div>
+      <div class="ic-metric">${escapeHtml(it.metric)}</div>
+      <div class="ic-narrative">${escapeHtml(it.narrative)}</div>
+      ${actionBtn}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function insightActionLabel(a){
+  switch (a.type) {
+    case 'filter_series':  return `Show series ${a.value} →`;
+    case 'filter_status':  return `Show ${a.value} trucks →`;
+    case 'open_vehicle':   return `Open ${a.value} →`;
+    case 'scroll_to':      return `Jump to section →`;
+    default: return '';
+  }
+}
+
+function renderInsightsMeta(payload){
+  const meta = document.getElementById('insightsMeta');
+  if (!meta) return;
+  const when = payload.generatedAt ? new Date(payload.generatedAt) : null;
+  const age  = payload.ageHours;
+  const ageLabel = (age !== undefined && age !== null)
+    ? (age < 1 ? 'just now' : age < 24 ? `${age.toFixed(1)}h ago` : `${(age/24).toFixed(1)}d ago`)
+    : '';
+  const stateLabel = payload.cached
+    ? `<span style="color:var(--muted-2)">Cached</span> · refreshed ${ageLabel}`
+    : `<span style="color:var(--good)">Fresh</span> · generated ${ageLabel}`;
+  meta.innerHTML = `${stateLabel} · <a style="color:var(--gold);cursor:pointer;text-decoration:underline" data-act="force">Force refresh</a>`;
+}
+
+function applyInsightAction(type, value){
+  switch (type) {
+    case 'filter_series': {
+      FILTER.series = new Set([value]);
+      document.querySelectorAll('#seriesList input[type="checkbox"]').forEach(cb => {
+        cb.checked = (cb.value === value);
+      });
+      applyFilter();
+      document.querySelector('.kpi-grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      break;
+    }
+    case 'filter_status': {
+      FILTER.status = value;
+      const st = document.getElementById('globalStatus');
+      if (st) st.value = value;
+      applyFilter();
+      document.querySelector('.kpi-grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      break;
+    }
+    case 'open_vehicle': {
+      openModal(value);
+      break;
+    }
+    case 'scroll_to': {
+      document.getElementById(value)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      break;
+    }
+    case 'none':
+    default: break;
+  }
+}
+
+// Delegated handlers for Insights section
+document.addEventListener('click', e => {
+  const card = e.target.closest('#insightsCard');
+  if (!card) return;
+  // Generate button → loadInsights
+  if (e.target.id === 'insightsBtn') return; // handled below by direct listener (bound in render)
+  // Action buttons inside cards
+  const actBtn = e.target.closest('.ic-action');
+  if (actBtn) {
+    e.stopPropagation();
+    applyInsightAction(actBtn.dataset.actionType, actBtn.dataset.actionValue);
+    return;
+  }
+  // Inline links: retry / force refresh
+  const link = e.target.closest('a[data-act]');
+  if (link) {
+    e.stopPropagation();
+    if (link.dataset.act === 'force') loadInsights(true);
+    else loadInsights(false);
+  }
+});
 
 // =========================
 // CARD CONTROLS — fullscreen + minimize on every card
